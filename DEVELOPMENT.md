@@ -68,6 +68,7 @@ Nearly everything is in `src/App.jsx` (about 15,900 lines). Search for these nam
 
 ## Checks
 
-There are no automated tests. `npm run lint` reports many existing unused-variable errors.
+`npm test` checks that the Full FS report (`src/fsReport.js`, used by the PDF, HTML, Word and Excel
+exports) adds up. The rest of the app has no automated tests. `npm run lint` reports many existing unused-variable errors.
 Treat any `no-undef` error as a real crash. After changing calculations, generate the sample
 and check the totals on the TB, BS and CF tabs.
