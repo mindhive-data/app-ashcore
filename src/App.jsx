@@ -876,11 +876,14 @@ const FSEngine = {
         bs.ltBorr = subledgerData.longTermBorrowings || 0;
       }
       
-      // Store borrowing movements for Cash Flow Statement
-      if (subledgerData.borrowingsDrawdowns !== undefined) {
+      // Store borrowing movements for Cash Flow Statement.
+      // Only when a borrowings subledger has been entered: otherwise the totals are 0 and would
+      // hide loan drawdowns/repayments that came through the bank (see loanProceeds in cf below).
+      const hasBorrowingsSubledger = subledgerData.hasSTBorrowings || subledgerData.hasLTBorrowings;
+      if (hasBorrowingsSubledger && subledgerData.borrowingsDrawdowns !== undefined) {
         bs.loanDrawdowns = subledgerData.borrowingsDrawdowns;
       }
-      if (subledgerData.borrowingsRepayments !== undefined) {
+      if (hasBorrowingsSubledger && subledgerData.borrowingsRepayments !== undefined) {
         bs.loanRepayments = subledgerData.borrowingsRepayments;
       }
       
@@ -1069,10 +1072,9 @@ const FSEngine = {
         const loanAccs = ['loan', 'short_term_loan', 'long_term_loan', 'lt_loan'];
         const loanCr = tb.filter(r => loanAccs.includes(r.acc)).reduce((s,r) => s + r.cr, 0);
         const loanDr = tb.filter(r => loanAccs.includes(r.acc)).reduce((s,r) => s + r.dr, 0);
-        const netLoan = loanCr - loanDr; // +ve = net drawdown, -ve = net repayment
         return {
-          loanProceeds:    bs.loanDrawdowns  !== undefined ? bs.loanDrawdowns  : Math.max(0,  netLoan),
-          loanRepayments:  bs.loanRepayments !== undefined ? -bs.loanRepayments : Math.min(0, netLoan),
+          loanProceeds:    bs.loanDrawdowns  !== undefined ? bs.loanDrawdowns  : loanCr,
+          loanRepayments:  bs.loanRepayments !== undefined ? -bs.loanRepayments : (loanDr ? -loanDr : 0),
         };
       })()),
       // BUG FIX: capitalInjection was using bs.cap - py_cap, which treats the entire
@@ -1168,6 +1170,31 @@ const FSEngine = {
 // parseCSVText returns { transactions: [], openingBalance: number|null }
 // openingBalance is extracted from Balance B/F or Opening Balance lines when found.
 // The calling upload handler uses openingBalance to auto-populate OB for the first FY month.
+// Convert an Excel worksheet to CSV text that parseCSVText can read.
+// - Date cells become YYYY-MM-DD, read from the Excel serial so the PC's timezone cannot shift the day.
+// - Cells containing commas (e.g. text amounts like "1,500.00") are quoted so they stay in one column.
+// The workbook must be read with { cellNF: true } so date formats are available.
+const worksheetToCSV = (worksheet, date1904 = false) => {
+  if (!worksheet || !worksheet['!ref']) return '';
+  const range = XLSX.utils.decode_range(worksheet['!ref']);
+  const lines = [];
+  for (let r = range.s.r; r <= range.e.r; r++) {
+    const cells = [];
+    for (let c = range.s.c; c <= range.e.c; c++) {
+      const cell = worksheet[XLSX.utils.encode_cell({ r, c })];
+      let value = cell?.v ?? '';
+      if (cell?.t === 'n' && cell.z && XLSX.SSF.is_date(cell.z)) {
+        const d = XLSX.SSF.parse_date_code(cell.v, { date1904 });
+        if (d) value = `${d.y}-${String(d.m).padStart(2, '0')}-${String(d.d).padStart(2, '0')}`;
+      }
+      const text = String(value).replace(/["\r\n]+/g, ' ').trim();
+      cells.push(text.includes(',') ? `"${text}"` : text);
+    }
+    if (cells.some(Boolean)) lines.push(cells.join(','));
+  }
+  return lines.join('\n');
+};
+
 const parseCSVText = (text, fileName, bankAccount, month, fyYear = null) => {
   // V10.1 - Fixed double-counting issue
   const lines = text.split('\n').filter(l => l.trim());
@@ -1290,7 +1317,7 @@ const parseCSVText = (text, fileName, bankAccount, month, fyYear = null) => {
     //                matches bfPattern; we detect it via the cells.
     if (detectedOpeningBalance === null) {
       const cellsForBF = line.includes(',')
-        ? line.split(',').map(c => c.trim())
+        ? parseCSVLine(line)
         : line.split(/\t/).map(c => c.trim());
       // Test the full line AND each individual cell (catches date-first formats where
       // the description cell is "Baki B/B" — anchored patterns like ^baki fail on the
@@ -1313,7 +1340,7 @@ const parseCSVText = (text, fileName, bankAccount, month, fyYear = null) => {
     // We check both: "was this the line that just triggered detection" AND "any cell matches".
     // This prevents the B/F row from being added as a transaction.
     {
-      const cells2 = line.includes(',') ? line.split(',').map(c=>c.trim()) : line.split(/\t/).map(c=>c.trim());
+      const cells2 = line.includes(',') ? parseCSVLine(line) : line.split(/\t/).map(c=>c.trim());
       if (cells2.some(cell => cell.length > 2 && bfPatterns.some(p => p.test(cell)))) continue;
     }
     
@@ -1504,6 +1531,8 @@ const parseCSVText = (text, fileName, bankAccount, month, fyYear = null) => {
 const fmt = (n) => new Intl.NumberFormat('en-MY', { style: 'currency', currency: 'MYR' }).format(n || 0);
 
 // V10: Standard months array - for new companies, use getReportingPeriodMonths() instead
+// Safe ratio formatter: null means no current liabilities → show N/A
+const fmtR = (v) => (v == null || !isFinite(v)) ? 'N/A' : v.toFixed(2);
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
 const sampleBanks = [
@@ -3490,7 +3519,7 @@ export default function App() {
       TAX_EXPENSE: ['tax', 'taxation', 'income tax', 'cukai'],
       
       // Balance Sheet - Assets
-      PPE: ['property plant equipment', 'ppe', 'fixed asset', 'net book value', 'nbv', 'aset tetap'],
+      // PPE_COST / PPE_ACC_DEP are handled by ppeMatches below
       INTANGIBLES: ['intangible', 'goodwill', 'trademark'],
       INVESTMENTS: ['investment', 'pelaburan'],
       INVENTORY: ['inventory', 'stock', 'inventories', 'inventori'],
@@ -3518,7 +3547,7 @@ export default function App() {
     const alwaysPositive = ['SALES', 'SERVICE_REVENUE', 'PURCHASE', 'DIRECT_COSTS', 'SALARY', 'RENT', 
       'UTILITIES', 'DEPRECIATION', 'OFFICE_SUPPLIES', 'PROFESSIONAL_FEES', 'MARKETING', 'TRANSPORT',
       'ENTERTAINMENT', 'INSURANCE', 'REPAIR_MAINTENANCE', 'TELEPHONE', 'BANK_CHARGES', 'MISC_EXPENSE',
-      'INTEREST_EXP', 'TAX_EXPENSE', 'PPE', 'INTANGIBLES', 'INVESTMENTS',
+      'INTEREST_EXP', 'TAX_EXPENSE', 'PPE_COST', 'PPE_ACC_DEP', 'INTANGIBLES', 'INVESTMENTS',
       'INVENTORY', 'TRADE_RECEIVABLES', 'OTHER_RECEIVABLES', 'CASH_BANK', 'LONG_TERM_LOAN', 'DEFERRED_TAX',
       'SHORT_TERM_LOAN', 'TRADE_PAYABLES', 'OTHER_PAYABLES', 'TAX_PAYABLE', 'SHARE_CAPITAL', 'RETAINED_PROFITS'];
     
@@ -3537,10 +3566,30 @@ export default function App() {
       return item;
     }));
     
+    // PPE: use cost and accumulated depreciation when the file shows both. If it only shows a
+    // net book value, enter that as cost with no accumulated depreciation (same as applyPriorFS).
+    const ppeMatches = (() => {
+      const find = (re, not) => priorFSRawData.find(d => re.test(d.label) && !(not && not.test(d.label)));
+      const ppe = /property,?\s*plant|\bppe\b|fixed asset|aset tetap|hartanah,?\s*loji/i;
+      const accDepRe = /accum\w*\.?\s*dep|susut\s*nilai\s*terkumpul/i;
+      const nbvRe = /net book value|\bnbv\b|carrying amount|nilai buku bersih/i;
+      const accDep = find(accDepRe);
+      const nbv = find(nbvRe);
+      const plain = find(ppe, new RegExp(`${accDepRe.source}|${nbvRe.source}|depreciation|susut|purchase|disposal`, 'i'));
+      const explicitCost = priorFSRawData.find(d => (ppe.test(d.label) && /\b(cost|kos)\b/i.test(d.label)) || /^(at\s+)?cost$/i.test(d.label.trim()));
+      const plainIsCost = plain && accDep && nbv &&
+        Math.abs(Math.abs(plain.value) - Math.abs(accDep.value) - Math.abs(nbv.value)) < 1;
+      const cost = explicitCost || (plainIsCost ? plain : null);
+      return cost ? { PPE_COST: cost, PPE_ACC_DEP: accDep } : { PPE_COST: nbv || plain };
+    })();
+
     // Map BS items
     setPriorBSItems(prev => prev.map(item => {
       const kws = keywords[item.id] || [item.label.toLowerCase()];
-      const match = priorFSRawData.find(d => 
+      const isPPE = item.id === 'PPE_COST' || item.id === 'PPE_ACC_DEP';
+      // Net book value only: clear any earlier accumulated depreciation so it is not deducted twice
+      if (item.id === 'PPE_ACC_DEP' && ppeMatches.PPE_COST && !ppeMatches.PPE_ACC_DEP) return { ...item, value: '', mapped: '' };
+      const match = isPPE ? ppeMatches[item.id] : priorFSRawData.find(d => 
         kws.some(kw => d.label.toLowerCase().includes(kw))
       );
       if (match) {
@@ -3751,13 +3800,9 @@ export default function App() {
           setLogs([...newLogs]);
           
           const arrayBuffer = await file.arrayBuffer();
-          const workbook = XLSX.read(arrayBuffer, { type: 'array', cellDates: true });
-          const sheetName = workbook.SheetNames[0];
-          const worksheet = workbook.Sheets[sheetName];
-          const jsonData = XLSX.utils.sheet_to_json(worksheet, { header: 1, defval: '' });
-          
-          // Convert to CSV-like text for parsing
-          const csvText = jsonData.map(row => row.join(',')).join('\n');
+          const workbook = XLSX.read(arrayBuffer, { type: 'array', cellNF: true });
+          const worksheet = workbook.Sheets[workbook.SheetNames[0]];
+          const csvText = worksheetToCSV(worksheet, !!workbook.Workbook?.WBProps?.date1904);
           const bank = banks.find(b => b.id === selectedBank);
           const { transactions: parsed, openingBalance: parsedOB } = parseCSVText(csvText, file.name, bank?.name || selectedBank, selectedMonth, currentYear);
 
@@ -3976,7 +4021,8 @@ export default function App() {
     // PY BS balances: Total Assets = RM284,000 = Total L+E ✓
     const samplePriorBS = generateInitialPriorBS();
     samplePriorBS.forEach(item => {
-      if      (item.id === 'PPE')               item.value = '92000';  // Cost 120k − AccDep 28k
+      if      (item.id === 'PPE_COST')          item.value = '120000';
+      else if (item.id === 'PPE_ACC_DEP')       item.value = '28000';  // NBV = 92,000
       else if (item.id === 'INVENTORY')         item.value = '35000';
       else if (item.id === 'TRADE_RECEIVABLES') item.value = '45000';
       else if (item.id === 'OTHER_RECEIVABLES') item.value = '12000';  // Deposits + prepayments
@@ -6196,9 +6242,6 @@ ${res.bs.ppe > 0 ? `
       
       // Subledger data
       hasPPERegister: ppeRegister && ppeRegister.length > 0,
-      hasLoanRegister: loanRegister && loanRegister.length > 0,
-      hasReceivablesRegister: receivablesRegister && receivablesRegister.length > 0,
-      hasPayablesRegister: payablesRegister && payablesRegister.length > 0,
     };
   };
 
@@ -7174,8 +7217,6 @@ ${html.replace(/<html[^>]*>/, '').replace(/<\/html>/, '').replace(/<head>[\s\S]*
     const isEN = meta.lang !== 'BM';
     
     const bar = (pct, color) => `<div style="height:14px;background:#e5e7eb;border-radius:3px;overflow:hidden"><div style="height:100%;width:${Math.min(pct,100)}%;background:${color};border-radius:3px"></div></div>`;
-    // Safe ratio formatter: null means no current liabilities → show N/A
-    const fmtR = (v) => (v == null || !isFinite(v)) ? 'N/A' : v.toFixed(2);
     const ratioColor = (v, goodThreshold, bad) => v == null ? '#64748b' : (bad ? (v <= goodThreshold ? '#059669' : '#dc2626') : (v >= goodThreshold ? '#059669' : '#dc2626'));
     
     const css = `@page{size:A4;margin:8mm}@media print{.page{page-break-after:always}.page:last-child{page-break-after:avoid}}*{box-sizing:border-box;margin:0;padding:0}body{font-family:'Segoe UI',Arial,sans-serif;font-size:9pt;color:#1f2937;max-width:210mm;margin:0 auto;background:#fff}.page{padding:12px;min-height:285mm;position:relative}.hdr{background:linear-gradient(135deg,#1e3a8a,#3b82f6);color:#fff;padding:12px 16px;border-radius:6px;margin-bottom:10px;display:flex;justify-content:space-between;align-items:center}.hdr h1{font-size:14pt;margin:0}.hdr .sub{font-size:8pt;opacity:.9}.hdr .meta{text-align:right;font-size:7pt;opacity:.8}.sec{margin-bottom:8px}.sec-title{font-size:10pt;font-weight:700;color:#1e3a8a;border-bottom:2px solid #3b82f6;padding-bottom:3px;margin-bottom:6px}.g2{display:grid;grid-template-columns:1fr 1fr;gap:8px}.g3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px}.g4{display:grid;grid-template-columns:1fr 1fr 1fr 1fr;gap:6px}.card{background:#f8fafc;border:1px solid #e2e8f0;border-radius:5px;padding:8px}.card.blue{background:linear-gradient(135deg,#eff6ff,#dbeafe);border-color:#93c5fd}.card.green{background:linear-gradient(135deg,#f0fdf4,#dcfce7);border-color:#86efac}.card.red{background:linear-gradient(135deg,#fef2f2,#fee2e2);border-color:#fca5a5}.card.purple{background:linear-gradient(135deg,#faf5ff,#f3e8ff);border-color:#c4b5fd}.card.amber{background:linear-gradient(135deg,#fffbeb,#fef3c7);border-color:#fcd34d}.kpi{text-align:center}.kv{font-size:15pt;font-weight:700;color:#1e3a8a}.kv.grn{color:#059669}.kv.rd{color:#dc2626}.kl{font-size:7pt;color:#64748b;text-transform:uppercase;margin-top:1px}.ks{font-size:7pt;color:#6b7280}table{width:100%;border-collapse:collapse;font-size:8pt}th,td{padding:3px 5px;text-align:left;border-bottom:1px solid #e5e7eb}th{background:#f1f5f9;font-weight:600;color:#475569;font-size:7pt}.r{text-align:right}.b{font-weight:700}.tr{background:#f1f5f9;font-weight:700;border-top:2px solid #3b82f6}.ftr{position:absolute;bottom:6px;left:12px;right:12px;text-align:center;font-size:7pt;color:#9ca3af;border-top:1px solid #e5e7eb;padding-top:3px}.ct{font-weight:600;color:#1e3a8a;margin-bottom:5px;font-size:8pt}`;
@@ -8992,8 +9033,11 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
   
   // Export as HTML
   const exportFullFS = (lang) => {
-    // Use new model-based Full FS system
-    downloadFullFS('html', lang);
+    // Same report as the PDF export, so both formats always show the same figures
+    const html = generateFullFS(lang);
+    if (!html) return;
+    const coName = (companyName || 'Company').replace(/[^a-zA-Z0-9]/g, '_');
+    downloadBlob(new Blob([html], { type: 'text/html;charset=utf-8' }), `${coName}_FS_${currentYear}_${lang}.html`);
     setShowExportModal(false);
     setLogs(prev => [...prev, { t: 'ok', m: `✓ Full FS (HTML) downloaded - ${lang}` }]);
   };
@@ -9971,115 +10015,8 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
                 <button 
                   type="button"
                   onClick={() => {
-                    console.log('MgmtPack PPT EN clicked');
                     if (!res) { alert('Please generate financial statements first.'); return; }
-                    try {
-                      const model = buildManagementPackModel({ lang: 'EN' });
-                      if (!model) { alert('Error building Management Pack.'); return; }
-                      
-                      const { meta, is, bs, ratios, arAgeing, apAgeing } = model;
-                      const { fmtNum, fmtPct, fmtK } = model.helpers;
-                      
-                      // Generate PowerPoint-compatible HTML (same approach as Word)
-                      const pptHtml = `<!DOCTYPE html>
-<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:p="urn:schemas-microsoft-com:office:powerpoint">
-<head>
-<meta charset="UTF-8">
-<meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
-<xml>
-  <o:DocumentProperties>
-    <o:Author>Management Account Automation</o:Author>
-    <o:Title>${meta.companyName} - Management Report</o:Title>
-  </o:DocumentProperties>
-</xml>
-<style>
-  body { font-family: Arial, sans-serif; margin: 40px; }
-  .slide { page-break-after: always; min-height: 500px; padding: 30px; border: 1px solid #ccc; margin-bottom: 20px; }
-  .slide:last-child { page-break-after: avoid; }
-  h1 { color: #1e3a8a; font-size: 28pt; text-align: center; margin-top: 150px; }
-  h2 { color: #3b82f6; font-size: 20pt; text-align: center; }
-  h3 { color: #1e3a8a; font-size: 18pt; border-bottom: 2px solid #3b82f6; padding-bottom: 5px; }
-  .subtitle { color: #64748b; font-size: 14pt; text-align: center; }
-  table { border-collapse: collapse; width: 80%; margin: 20px auto; }
-  th, td { border: 1px solid #e5e7eb; padding: 10px 15px; text-align: left; }
-  th { background: #f1f5f9; color: #1e3a8a; }
-  .right { text-align: right; }
-  .highlight { background: #dbeafe; }
-</style>
-</head>
-<body>
-<!-- Slide 1: Title -->
-<div class="slide">
-  <h1>${meta.companyName}</h1>
-  <h2>Management Report</h2>
-  <p class="subtitle">Financial Year ${meta.year}</p>
-  <p class="subtitle">Generated: ${meta.generated}</p>
-</div>
-
-<!-- Slide 2: KPIs -->
-<div class="slide">
-  <h3>Key Performance Indicators</h3>
-  <table>
-    <tr><th>Metric</th><th class="right">Value</th></tr>
-    <tr><td>Revenue</td><td class="right">RM ${fmtK(is.rev)}</td></tr>
-    <tr class="highlight"><td>Gross Profit</td><td class="right">RM ${fmtK(is.gp)} (${fmtPct(ratios.gpMargin)})</td></tr>
-    <tr><td>Net Profit</td><td class="right">RM ${fmtK(is.np)} (${fmtPct(ratios.npMargin)})</td></tr>
-    <tr class="highlight"><td>Cash Balance</td><td class="right">RM ${fmtK(bs.cash)}</td></tr>
-    <tr><td>Current Ratio</td><td class="right">${fmtR(ratios.currentRatio)}</td></tr>
-    <tr class="highlight"><td>Debt to Equity</td><td class="right">${ratios.debtToEquity.toFixed(2)}</td></tr>
-  </table>
-</div>
-
-<!-- Slide 3: P&L -->
-<div class="slide">
-  <h3>Profit & Loss Summary</h3>
-  <table>
-    <tr><th>Item</th><th class="right">Amount (RM)</th><th class="right">%</th></tr>
-    <tr><td>Revenue</td><td class="right">${fmtNum(is.rev)}</td><td class="right">100%</td></tr>
-    <tr><td>Cost of Sales</td><td class="right">(${fmtNum(is.cos)})</td><td class="right">${fmtPct(is.rev > 0 ? is.cos/is.rev*100 : 0)}</td></tr>
-    <tr class="highlight"><td><strong>Gross Profit</strong></td><td class="right"><strong>${fmtNum(is.gp)}</strong></td><td class="right"><strong>${fmtPct(ratios.gpMargin)}</strong></td></tr>
-    <tr><td>Operating Expenses</td><td class="right">(${fmtNum(is.adm)})</td><td class="right">${fmtPct(is.rev > 0 ? is.adm/is.rev*100 : 0)}</td></tr>
-    <tr class="highlight"><td><strong>Net Profit</strong></td><td class="right"><strong>${fmtNum(is.np)}</strong></td><td class="right"><strong>${fmtPct(ratios.npMargin)}</strong></td></tr>
-  </table>
-</div>
-
-<!-- Slide 4: Financial Ratios -->
-<div class="slide">
-  <h3>Financial Ratios</h3>
-  <table>
-    <tr><th>Ratio</th><th class="right">Value</th><th>Status</th></tr>
-    <tr><td>Current Ratio</td><td class="right">${fmtR(ratios.currentRatio)}</td><td>${ratios.currentRatio == null ? 'N/A' : ratios.currentRatio >= 1 ? '✓ Good' : '⚠ Low'}</td></tr>
-    <tr><td>Quick Ratio</td><td class="right">${fmtR(ratios.quickRatio)}</td><td>${ratios.quickRatio == null ? 'N/A' : ratios.quickRatio >= 1 ? '✓ Good' : '⚠ Low'}</td></tr>
-    <tr><td>Debt to Equity</td><td class="right">${ratios.debtToEquity.toFixed(2)}</td><td>${ratios.debtToEquity <= 1 ? '✓ Good' : '⚠ High'}</td></tr>
-    <tr><td>Return on Equity</td><td class="right">${fmtPct(ratios.roe)}</td><td>${ratios.roe >= 10 ? '✓ Good' : '⚠ Low'}</td></tr>
-    <tr><td>Working Capital</td><td class="right">RM ${fmtNum(ratios.workingCapital)}</td><td>${ratios.workingCapital >= 0 ? '✓ Positive' : '⚠ Negative'}</td></tr>
-  </table>
-</div>
-
-<!-- Slide 5: AR/AP Ageing -->
-<div class="slide">
-  <h3>Receivables & Payables Ageing</h3>
-  <table>
-    <tr><th>Ageing</th><th class="right">Receivables (RM)</th><th class="right">Payables (RM)</th></tr>
-    <tr><td>Current</td><td class="right">${fmtNum(arAgeing.current)}</td><td class="right">${fmtNum(apAgeing.current)}</td></tr>
-    <tr><td>1-30 days</td><td class="right">${fmtNum(arAgeing.d30)}</td><td class="right">${fmtNum(apAgeing.d30)}</td></tr>
-    <tr><td>31-60 days</td><td class="right">${fmtNum(arAgeing.d60)}</td><td class="right">${fmtNum(apAgeing.d60)}</td></tr>
-    <tr><td>61-90 days</td><td class="right">${fmtNum(arAgeing.d90)}</td><td class="right">${fmtNum(apAgeing.d90)}</td></tr>
-    <tr class="highlight"><td><strong>> 90 days</strong></td><td class="right"><strong>${fmtNum(arAgeing.over90)}</strong></td><td class="right"><strong>${fmtNum(apAgeing.over90)}</strong></td></tr>
-    <tr><td><strong>Total</strong></td><td class="right"><strong>${fmtNum(arAgeing.total)}</strong></td><td class="right"><strong>${fmtNum(apAgeing.total)}</strong></td></tr>
-  </table>
-</div>
-</body>
-</html>`;
-                      
-                      const blob = new Blob([pptHtml], { type: 'application/vnd.ms-powerpoint;charset=utf-8' });
-                      downloadBlob(blob, `${(meta.companyName || 'Company').replace(/[^a-zA-Z0-9]/g, '_')}_MgmtPack_${meta.year}_EN.ppt`);
-                      setLogs(prev => [...prev, { t: 'ok', m: '✓ Management Pack PPT downloaded (EN)' }]);
-                      setShowExportModal(false);
-                    } catch (err) { 
-                      console.error('PPT error:', err); 
-                      alert('Error generating PowerPoint: ' + err.message); 
-                    }
+                    generateManagementPackPPTX(buildManagementPackModel({ lang: 'EN' }), 'EN');
                   }}
                   style={{ padding: 10, background: 'rgba(249,115,22,0.15)', border: '2px solid rgba(249,115,22,0.4)', borderRadius: 8, cursor: 'pointer' }}
                 >
@@ -10088,115 +10025,8 @@ ${res.bs.borr > 0 ? `<h3>${noteN.borrowings}. ${isEN ? 'BORROWINGS' : 'PINJAMAN'
                 <button 
                   type="button"
                   onClick={() => {
-                    console.log('MgmtPack PPT BM clicked');
                     if (!res) { alert('Please generate financial statements first.'); return; }
-                    try {
-                      const model = buildManagementPackModel({ lang: 'BM' });
-                      if (!model) { alert('Error building Management Pack.'); return; }
-                      
-                      const { meta, is, bs, ratios, arAgeing, apAgeing } = model;
-                      const { fmtNum, fmtPct, fmtK } = model.helpers;
-                      
-                      // Generate PowerPoint-compatible HTML (same approach as Word)
-                      const pptHtml = `<!DOCTYPE html>
-<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:p="urn:schemas-microsoft-com:office:powerpoint">
-<head>
-<meta charset="UTF-8">
-<meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
-<xml>
-  <o:DocumentProperties>
-    <o:Author>Management Account Automation</o:Author>
-    <o:Title>${meta.companyName} - Laporan Pengurusan</o:Title>
-  </o:DocumentProperties>
-</xml>
-<style>
-  body { font-family: Arial, sans-serif; margin: 40px; }
-  .slide { page-break-after: always; min-height: 500px; padding: 30px; border: 1px solid #ccc; margin-bottom: 20px; }
-  .slide:last-child { page-break-after: avoid; }
-  h1 { color: #1e3a8a; font-size: 28pt; text-align: center; margin-top: 150px; }
-  h2 { color: #3b82f6; font-size: 20pt; text-align: center; }
-  h3 { color: #1e3a8a; font-size: 18pt; border-bottom: 2px solid #3b82f6; padding-bottom: 5px; }
-  .subtitle { color: #64748b; font-size: 14pt; text-align: center; }
-  table { border-collapse: collapse; width: 80%; margin: 20px auto; }
-  th, td { border: 1px solid #e5e7eb; padding: 10px 15px; text-align: left; }
-  th { background: #f1f5f9; color: #1e3a8a; }
-  .right { text-align: right; }
-  .highlight { background: #dbeafe; }
-</style>
-</head>
-<body>
-<!-- Slide 1: Title -->
-<div class="slide">
-  <h1>${meta.companyName}</h1>
-  <h2>Laporan Pengurusan</h2>
-  <p class="subtitle">Tahun Kewangan ${meta.year}</p>
-  <p class="subtitle">Dijana: ${meta.generated}</p>
-</div>
-
-<!-- Slide 2: KPIs -->
-<div class="slide">
-  <h3>Petunjuk Prestasi Utama</h3>
-  <table>
-    <tr><th>Metrik</th><th class="right">Nilai</th></tr>
-    <tr><td>Hasil</td><td class="right">RM ${fmtK(is.rev)}</td></tr>
-    <tr class="highlight"><td>Untung Kasar</td><td class="right">RM ${fmtK(is.gp)} (${fmtPct(ratios.gpMargin)})</td></tr>
-    <tr><td>Untung Bersih</td><td class="right">RM ${fmtK(is.np)} (${fmtPct(ratios.npMargin)})</td></tr>
-    <tr class="highlight"><td>Baki Tunai</td><td class="right">RM ${fmtK(bs.cash)}</td></tr>
-    <tr><td>Nisbah Semasa</td><td class="right">${fmtR(ratios.currentRatio)}</td></tr>
-    <tr class="highlight"><td>Hutang kepada Ekuiti</td><td class="right">${ratios.debtToEquity.toFixed(2)}</td></tr>
-  </table>
-</div>
-
-<!-- Slide 3: P&L -->
-<div class="slide">
-  <h3>Ringkasan Untung Rugi</h3>
-  <table>
-    <tr><th>Perkara</th><th class="right">Jumlah (RM)</th><th class="right">%</th></tr>
-    <tr><td>Hasil</td><td class="right">${fmtNum(is.rev)}</td><td class="right">100%</td></tr>
-    <tr><td>Kos Jualan</td><td class="right">(${fmtNum(is.cos)})</td><td class="right">${fmtPct(is.rev > 0 ? is.cos/is.rev*100 : 0)}</td></tr>
-    <tr class="highlight"><td><strong>Untung Kasar</strong></td><td class="right"><strong>${fmtNum(is.gp)}</strong></td><td class="right"><strong>${fmtPct(ratios.gpMargin)}</strong></td></tr>
-    <tr><td>Perbelanjaan Operasi</td><td class="right">(${fmtNum(is.adm)})</td><td class="right">${fmtPct(is.rev > 0 ? is.adm/is.rev*100 : 0)}</td></tr>
-    <tr class="highlight"><td><strong>Untung Bersih</strong></td><td class="right"><strong>${fmtNum(is.np)}</strong></td><td class="right"><strong>${fmtPct(ratios.npMargin)}</strong></td></tr>
-  </table>
-</div>
-
-<!-- Slide 4: Financial Ratios -->
-<div class="slide">
-  <h3>Nisbah Kewangan</h3>
-  <table>
-    <tr><th>Nisbah</th><th class="right">Nilai</th><th>Status</th></tr>
-    <tr><td>Nisbah Semasa</td><td class="right">${fmtR(ratios.currentRatio)}</td><td>${ratios.currentRatio == null ? 'N/A' : ratios.currentRatio >= 1 ? '✓ Baik' : '⚠ Rendah'}</td></tr>
-    <tr><td>Nisbah Cepat</td><td class="right">${fmtR(ratios.quickRatio)}</td><td>${ratios.quickRatio == null ? 'N/A' : ratios.quickRatio >= 1 ? '✓ Baik' : '⚠ Rendah'}</td></tr>
-    <tr><td>Hutang kepada Ekuiti</td><td class="right">${ratios.debtToEquity.toFixed(2)}</td><td>${ratios.debtToEquity <= 1 ? '✓ Baik' : '⚠ Tinggi'}</td></tr>
-    <tr><td>Pulangan atas Ekuiti</td><td class="right">${fmtPct(ratios.roe)}</td><td>${ratios.roe >= 10 ? '✓ Baik' : '⚠ Rendah'}</td></tr>
-    <tr><td>Modal Kerja</td><td class="right">RM ${fmtNum(ratios.workingCapital)}</td><td>${ratios.workingCapital >= 0 ? '✓ Positif' : '⚠ Negatif'}</td></tr>
-  </table>
-</div>
-
-<!-- Slide 5: AR/AP Ageing -->
-<div class="slide">
-  <h3>Pengumuran Penghutang & Pemiutang</h3>
-  <table>
-    <tr><th>Umur</th><th class="right">Penghutang (RM)</th><th class="right">Pemiutang (RM)</th></tr>
-    <tr><td>Semasa</td><td class="right">${fmtNum(arAgeing.current)}</td><td class="right">${fmtNum(apAgeing.current)}</td></tr>
-    <tr><td>1-30 hari</td><td class="right">${fmtNum(arAgeing.d30)}</td><td class="right">${fmtNum(apAgeing.d30)}</td></tr>
-    <tr><td>31-60 hari</td><td class="right">${fmtNum(arAgeing.d60)}</td><td class="right">${fmtNum(apAgeing.d60)}</td></tr>
-    <tr><td>61-90 hari</td><td class="right">${fmtNum(arAgeing.d90)}</td><td class="right">${fmtNum(apAgeing.d90)}</td></tr>
-    <tr class="highlight"><td><strong>> 90 hari</strong></td><td class="right"><strong>${fmtNum(arAgeing.over90)}</strong></td><td class="right"><strong>${fmtNum(apAgeing.over90)}</strong></td></tr>
-    <tr><td><strong>Jumlah</strong></td><td class="right"><strong>${fmtNum(arAgeing.total)}</strong></td><td class="right"><strong>${fmtNum(apAgeing.total)}</strong></td></tr>
-  </table>
-</div>
-</body>
-</html>`;
-                      
-                      const blob = new Blob([pptHtml], { type: 'application/vnd.ms-powerpoint;charset=utf-8' });
-                      downloadBlob(blob, `${(meta.companyName || 'Company').replace(/[^a-zA-Z0-9]/g, '_')}_MgmtPack_${meta.year}_BM.ppt`);
-                      setLogs(prev => [...prev, { t: 'ok', m: '✓ Management Pack PPT downloaded (BM)' }]);
-                      setShowExportModal(false);
-                    } catch (err) { 
-                      console.error('PPT error:', err); 
-                      alert('Error generating PowerPoint: ' + err.message); 
-                    }
+                    generateManagementPackPPTX(buildManagementPackModel({ lang: 'BM' }), 'BM');
                   }}
                   style={{ padding: 10, background: 'rgba(249,115,22,0.15)', border: '2px solid rgba(249,115,22,0.4)', borderRadius: 8, cursor: 'pointer' }}
                 >

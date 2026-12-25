@@ -68,6 +68,6 @@ Nearly everything is in `src/App.jsx` (about 15,900 lines). Search for these nam
 
 ## Checks
 
-There are no automated tests. `npm run lint` reports many existing errors; the
-`no-undef` ones are real crashes. After changing calculations, generate the sample
+There are no automated tests. `npm run lint` reports many existing unused-variable errors.
+Treat any `no-undef` error as a real crash. After changing calculations, generate the sample
 and check the totals on the TB, BS and CF tabs.
